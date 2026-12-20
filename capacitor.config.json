@@ -1,0 +1,13 @@
+{
+  "appId": "xyz.eggrelay.mobile",
+  "appName": "Egg Relay",
+  "webDir": "dist",
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}
