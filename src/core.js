@@ -268,3 +268,82 @@ export function resolveHostEditCredentials({
   };
 }
 
+/**
+ * 汇总密钥列表的本周期已用次数，严格区分：
+ * - unavailable：服务端缺少 /__gateway/quota/keys 接口（quotaOverview === null）或全部缺失合法数值；
+ * - partial：仅部分 Key 命中合法非负数字（展示「已统计 N/M 把 · 合计 X 次」）；
+ * - complete：全部 Key 均有合法非负数字（含真实 0 次）。
+ */
+export function summarizeKeyQuotaUsage(tokens, quotaOverview) {
+  const list = Array.isArray(tokens) ? tokens : [];
+  const total = list.length;
+  if (!quotaOverview || typeof quotaOverview !== 'object') {
+    return {
+      mode: 'unavailable',
+      totalUsed: null,
+      counted: 0,
+      total,
+      label: '本周期用量：暂无统计',
+    };
+  }
+  let counted = 0;
+  let totalUsed = 0;
+  for (const t of list) {
+    if (!t || !t.key) continue;
+    const fullKey = 'sk-' + String(t.key);
+    const info = quotaOverview[fullKey];
+    if (!info || typeof info !== 'object') continue;
+    const v = info.total_used;
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      counted += 1;
+      totalUsed += v;
+    }
+  }
+  if (total > 0 && counted === 0) {
+    return {
+      mode: 'unavailable',
+      totalUsed: null,
+      counted: 0,
+      total,
+      label: '本周期用量：暂无统计',
+    };
+  }
+  if (counted < total) {
+    return {
+      mode: 'partial',
+      totalUsed,
+      counted,
+      total,
+      label: `已统计 ${counted}/${total} 把 · 合计 ${totalUsed} 次`,
+    };
+  }
+  return {
+    mode: 'complete',
+    totalUsed,
+    counted,
+    total,
+    label: `本周期合计已用 ${totalUsed} 次`,
+  };
+}
+
+/**
+ * 分类上游号池配额接口异常：
+ * - NEED_PASSWORD：必须向上抛出以触发解锁提示，绝不静默吞掉；
+ * - 404 / 405：老版本或未启用内置上游，返回 unsupported（静默隐藏卡片）；
+ * - 其余网络/5xx 异常：返回 unavailable（不阻塞主界面发 Key，在运行情况页给出轻提示）。
+ */
+export function classifyUpstreamQuotaError(err) {
+  if (err && err.code === 'NEED_PASSWORD') {
+    return { rethrow: true, status: 'need_password', message: err.message || '需要重新登录' };
+  }
+  if (err && (err.status === 404 || err.status === 405)) {
+    return { rethrow: false, status: 'unsupported', message: '' };
+  }
+  return {
+    rethrow: false,
+    status: 'unavailable',
+    message: (err && err.message) || '上游号池暂时不可用',
+  };
+}
+
+

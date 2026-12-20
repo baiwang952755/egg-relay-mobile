@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
+  classifyUpstreamQuotaError,
   extractTargetSessionCookie,
   isTrustedPrivateHost,
   nextBeijing16Ts,
@@ -9,6 +10,7 @@ import {
   parseStrictQuotaInt,
   resolveFriendOrigin,
   resolveHostEditCredentials,
+  summarizeKeyQuotaUsage,
 } from '../src/core.js';
 import {
   __setTestHooks,
@@ -677,6 +679,124 @@ test('deleteProfile isolates state across A->B, late responses, non-active, last
     __setTestHooks({});
   }
 });
+
+test('summarizeKeyQuotaUsage distinguishes missing API, partial data, real zero, and full totals', () => {
+  const tokens = [
+    { id: 1, key: 'aaa' },
+    { id: 2, key: 'bbb' },
+  ];
+
+  // 1. Old server missing /__gateway/quota/keys -> unavailable (never fake 0)
+  const missApi = summarizeKeyQuotaUsage(tokens, null);
+  assert.equal(missApi.mode, 'unavailable');
+  assert.equal(missApi.totalUsed, null);
+  assert.match(missApi.label, /暂无统计/);
+
+  // 2. Empty/invalid records -> unavailable
+  const invalidOnly = summarizeKeyQuotaUsage(tokens, {
+    'sk-aaa': { total_used: 'bad' },
+    'sk-bbb': { total_used: -1 },
+  });
+  assert.equal(invalidOnly.mode, 'unavailable');
+  assert.equal(invalidOnly.totalUsed, null);
+
+  // 3. Partial records -> partial (1/2)
+  const partial = summarizeKeyQuotaUsage(tokens, {
+    'sk-aaa': { total_used: 4 },
+  });
+  assert.equal(partial.mode, 'partial');
+  assert.equal(partial.counted, 1);
+  assert.equal(partial.total, 2);
+  assert.equal(partial.totalUsed, 4);
+  assert.match(partial.label, /已统计 1\/2/);
+
+  // 4. Real zero -> complete with 0
+  const realZero = summarizeKeyQuotaUsage(tokens, {
+    'sk-aaa': { total_used: 0 },
+    'sk-bbb': { total_used: 0 },
+  });
+  assert.equal(realZero.mode, 'complete');
+  assert.equal(realZero.totalUsed, 0);
+
+  // 5. Full sum -> complete with 10
+  const full = summarizeKeyQuotaUsage(tokens, {
+    'sk-aaa': { total_used: 3 },
+    'sk-bbb': { total_used: 7 },
+  });
+  assert.equal(full.mode, 'complete');
+  assert.equal(full.totalUsed, 10);
+});
+
+test('logs sequence guard drops out-of-order & late errors, and classifyUpstreamQuotaError preserves NEED_PASSWORD', async () => {
+  // 1. Upstream quota error classification
+  const needPwErr = Object.assign(new Error('need login'), { code: 'NEED_PASSWORD' });
+  assert.equal(classifyUpstreamQuotaError(needPwErr).rethrow, true);
+  assert.equal(classifyUpstreamQuotaError(Object.assign(new Error('not found'), { status: 404 })).status, 'unsupported');
+  assert.equal(classifyUpstreamQuotaError(Object.assign(new Error('bad gw'), { status: 502 })).status, 'unavailable');
+
+  // 2. Simulate loadLogs out-of-order responses + late failure on same host
+  const st = {
+    sessionEpoch: 1,
+    logsOnlyError: false,
+    logsRequestSeq: 0,
+    logs: [],
+    logStats: null,
+    logsError: '',
+  };
+  let resolveAll;
+  let resolveOnlyErr;
+  let rejectStale;
+  const runLoad = (promiseFactory) => {
+    const epoch = st.sessionEpoch;
+    const reqSeq = ++st.logsRequestSeq;
+    const onlyErrSnap = Boolean(st.logsOnlyError);
+    st.logsError = '';
+    st.logs = [];
+    st.logStats = null;
+    return promiseFactory()
+      .then((d) => {
+        if (st.sessionEpoch !== epoch || st.logsRequestSeq !== reqSeq || Boolean(st.logsOnlyError) !== onlyErrSnap) {
+          return;
+        }
+        st.logs = d.logs;
+        st.logStats = d.stats;
+      })
+      .catch((err) => {
+        if (st.sessionEpoch !== epoch || st.logsRequestSeq !== reqSeq || Boolean(st.logsOnlyError) !== onlyErrSnap) {
+          return;
+        }
+        st.logs = [];
+        st.logStats = null;
+        st.logsError = err.message;
+      });
+  };
+
+  const pAll = runLoad(() => new Promise((r) => { resolveAll = r; }));
+  const pStaleErr = runLoad(() => new Promise((_, rej) => { rejectStale = rej; }));
+  st.logsOnlyError = true;
+  const pOnlyErr = runLoad(() => new Promise((r) => { resolveOnlyErr = r; }));
+
+  // Latest filter (only_error=true) resolves FIRST
+  resolveOnlyErr({ logs: [{ status: 503 }], stats: { total_tokens: 5 } });
+  await pOnlyErr;
+  assert.equal(st.logs.length, 1);
+  assert.equal(st.logs[0].status, 503);
+  assert.equal(st.logStats.total_tokens, 5);
+
+  // Older "all" request resolves LATER -> must be dropped
+  resolveAll({ logs: [{ status: 200 }], stats: { total_tokens: 100 } });
+  await pAll;
+  assert.equal(st.logs[0].status, 503);
+  assert.equal(st.logStats.total_tokens, 5);
+
+  // Stale request rejects LATER -> must not wipe current results or set logsError
+  rejectStale(new Error('late timeout'));
+  await pStaleErr;
+  assert.equal(st.logsError, '');
+  assert.equal(st.logs[0].status, 503);
+  assert.equal(st.logStats.total_tokens, 5);
+});
+
 
 
 

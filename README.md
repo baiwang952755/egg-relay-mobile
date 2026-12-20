@@ -2,7 +2,13 @@
 
 **想给朋友发 Key？掏出安卓手机就能办。** 只要你已经搭好了 Egg Relay，手机也能连上管理后台，就能在 App 里创建 Key、设置额度，再把地址和 Key 一起复制给朋友。
 
-[📥 直接下载安卓版 v1.1.4](https://github.com/baiwang952755/egg-relay-mobile/releases/download/v1.1.4/EggRelay-Mobile-v1.1.4-release.apk) · [查看最新版本和校验文件](https://github.com/baiwang952755/egg-relay-mobile/releases/latest)
+[📥 直接下载安卓版 v1.1.7](https://github.com/baiwang952755/egg-relay-mobile/releases/download/v1.1.7/EggRelay-Mobile-v1.1.7-release.apk) · [查看最新版本和校验文件](https://github.com/baiwang952755/egg-relay-mobile/releases/latest)
+
+## ✨ v1.1.7 有什么新变化？
+
+- **朋友用了多少次？** 在密钥页直接看每把 Key 本周期的用量。点「查/改额度」还能看到各模型的使用进度。服务端没提供数据时会显示「暂无统计」，只返回一部分时会标出统计了几把 Key。
+- **账号池还剩多少额度？** 打开「运行情况」，蓝条看剩余调用次数，绿条看剩余 Token。需要服务端支持号池统计，未设置 Token 上限的模型不显示绿条。
+- **出错的请求用了多少 Token？** 勾选「仅失败」，输入、输出和总 Token 会跟着筛选更新。统计覆盖所有符合条件的日志，下面的明细最多展示最近 60 条。
 
 ## 🙋 我需要装吗？
 

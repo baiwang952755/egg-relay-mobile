@@ -20,11 +20,13 @@ import {
   setHostSecret,
 } from './api.js';
 import {
+  classifyUpstreamQuotaError,
   nextBeijing16Ts,
   normalizeAndValidateServerUrl,
   parseStrictQuotaInt,
   resolveFriendOrigin,
   resolveHostEditCredentials,
+  summarizeKeyQuotaUsage,
 } from './core.js';
 
 const state = {
@@ -34,12 +36,18 @@ const state = {
   error: '',
   needUnlock: false,
   tokens: [],
+  quotaOverview: null,
   knownModels: [],
   friendBaseUrl: '',
   health: null,
+  upstreamQuotas: null,
+  upstreamQuotasStatus: 'idle', // 'idle' | 'ok' | 'unsupported' | 'unavailable'
+  upstreamQuotasError: '',
   logs: [],
+  logStats: null,
   logsError: '',
   logsOnlyError: false,
+  logsRequestSeq: 0,
   capabilities: {
     modelsSwitch: true,
     adminToggle: true,
@@ -81,11 +89,17 @@ function resetHostScopedState() {
   state.error = '';
   state.needUnlock = false;
   state.tokens = [];
+  state.quotaOverview = null;
   state.knownModels = [];
   state.friendBaseUrl = '';
   state.health = null;
+  state.upstreamQuotas = null;
+  state.upstreamQuotasStatus = 'idle';
+  state.upstreamQuotasError = '';
   state.logs = [];
+  state.logStats = null;
   state.logsError = '';
+  state.logsRequestSeq += 1;
   state.capabilities = { modelsSwitch: true, adminToggle: true };
 }
 
@@ -208,13 +222,35 @@ async function refreshData({ manual = false } = {}) {
       if (!isSameSession(active.id, epoch)) return;
     }
 
-    const [tokRes, modelRes, slugRes, fixedRes, quickRes, healthRes] = await Promise.all([
+    let upQuotaStatus = 'idle';
+    let upQuotaErr = '';
+    const fetchUpstreamQuotas = async () => {
+      try {
+        const res = await apiRequest('/upstream/stats/quotas', { profile: active });
+        if (res && Array.isArray(res.models)) {
+          upQuotaStatus = 'ok';
+          return res;
+        }
+        upQuotaStatus = 'unsupported';
+        return null;
+      } catch (err) {
+        const cls = classifyUpstreamQuotaError(err);
+        if (cls.rethrow) throw err;
+        upQuotaStatus = cls.status;
+        upQuotaErr = cls.message;
+        return null;
+      }
+    };
+
+    const [tokRes, quotaKeysRes, modelRes, slugRes, fixedRes, quickRes, healthRes, upQuotaRes] = await Promise.all([
       apiRequest('/api/token/', { profile: active }),
+      optionalGet('/__gateway/quota/keys', active),
       optionalGet('/__gateway/known-models', active),
       optionalGet('/__gateway/slug', active),
       optionalGet('/__gateway/fixed-domain', active),
       optionalGet('/__gateway/quick-url', active),
       apiRequest('/__gateway/health', { profile: active }),
+      fetchUpstreamQuotas(),
     ]);
 
     if (!isSameSession(active.id, epoch)) return;
@@ -225,9 +261,21 @@ async function refreshData({ manual = false } = {}) {
         : Array.isArray(tokRes && tokRes.data)
           ? tokRes.data
           : [];
+    if (quotaKeysRes && Array.isArray(quotaKeysRes.keys)) {
+      const qMap = {};
+      for (const qk of quotaKeysRes.keys) {
+        if (qk && qk.key) qMap[String(qk.key)] = qk;
+      }
+      state.quotaOverview = qMap;
+    } else {
+      state.quotaOverview = null;
+    }
     state.knownModels = Array.isArray(modelRes && modelRes.models) ? modelRes.models : [];
     state.friendBaseUrl = resolveFriendOrigin(slugRes, fixedRes, quickRes);
     state.health = healthRes;
+    state.upstreamQuotas = upQuotaRes;
+    state.upstreamQuotasStatus = upQuotaStatus;
+    state.upstreamQuotasError = upQuotaErr;
     if (manual) {
       showToast('已刷新最新数据');
     }
@@ -251,20 +299,46 @@ async function loadLogs() {
   const active = getActiveProfile();
   if (!active) return;
   const epoch = state.sessionEpoch;
+  const reqSeq = ++state.logsRequestSeq;
+  const onlyErrSnap = Boolean(state.logsOnlyError);
+  // 切换筛选或重新拉取时立刻清空旧统计与旧列表，避免新旧筛选错位展示
   state.logsError = '';
+  state.logs = [];
+  state.logStats = null;
+  render();
   try {
-    const qs = state.logsOnlyError ? '?limit=60&only_error=1' : '?limit=60';
+    const qs = onlyErrSnap ? '?limit=60&only_error=1' : '?limit=60';
     const d = await apiRequest(`/__gateway/logs${qs}`, { profile: active });
-    if (!isSameSession(active.id, epoch)) return;
+    if (
+      !isSameSession(active.id, epoch) ||
+      state.logsRequestSeq !== reqSeq ||
+      Boolean(state.logsOnlyError) !== onlyErrSnap
+    ) {
+      return;
+    }
     state.logs = Array.isArray(d && d.logs)
       ? d.logs
       : Array.isArray(d && d.items)
         ? d.items
         : [];
+    state.logStats = d && d.stats && typeof d.stats === 'object' ? d.stats : null;
     render();
   } catch (err) {
-    if (!isSameSession(active.id, epoch)) return;
-    state.logsError = err.message || String(err);
+    if (
+      !isSameSession(active.id, epoch) ||
+      state.logsRequestSeq !== reqSeq ||
+      Boolean(state.logsOnlyError) !== onlyErrSnap
+    ) {
+      return;
+    }
+    state.logs = [];
+    state.logStats = null;
+    if (err && err.code === 'NEED_PASSWORD') {
+      state.needUnlock = true;
+      state.logsError = '';
+    } else {
+      state.logsError = err.message || String(err);
+    }
     render();
   }
 }
@@ -661,17 +735,25 @@ async function openQuotaModal(token) {
       <div class="muted" style="margin-bottom:8px">单独给某个模型改次数（留空=跟上面一样，填 -1=不限，填 0=禁止）：</div>
       <div id="q-rows">
         ${rows
-          .map(
-            (r, idx) => `
+          .map((r, idx) => {
+            const used = Number(r.used ?? 0);
+            const limit = Number(r.quota ?? 0);
+            const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+            const barHtml =
+              limit > 0
+                ? `<div class="q-bar"><div class="q-bar-fill ${pct >= 80 ? 'warn' : ''}" style="width:${pct}%"></div></div>`
+                : '';
+            return `
           <div class="quota-row" data-idx="${idx}">
             <div style="min-width:0;flex:1">
               <div class="mono" style="font-size:12px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.model)}</div>
-              <div class="muted">已用 ${esc(r.used ?? 0)} / 上限 ${r.quota === -1 ? '不限' : esc(r.quota ?? 0)} · 剩 ${r.remaining === -1 ? '不限' : esc(r.remaining ?? 0)}</div>
+              <div class="muted">已用 ${esc(used)} / 上限 ${limit === -1 ? '不限' : esc(limit)} · 剩 ${r.remaining === -1 ? '不限' : esc(r.remaining ?? 0)}</div>
+              ${barHtml}
             </div>
             <input class="quota-input" type="number" min="-1" />
             <button class="btn sm primary q-row-save">存</button>
-          </div>`
-          )
+          </div>`;
+          })
           .join('')}
       </div>
       `,
@@ -1194,6 +1276,7 @@ function renderKeysView() {
   if (state.loading && !state.tokens.length) {
     return `<div class="card"><div class="muted">正在拉取好友 Key 列表...</div></div>`;
   }
+  const quotaSummary = summarizeKeyQuotaUsage(state.tokens, state.quotaOverview);
   const cards = state.tokens
     .map((t) => {
       const fullKey = 'sk-' + t.key;
@@ -1203,6 +1286,13 @@ function renderKeysView() {
         t.model_mode === 'whitelist'
           ? `<span class="tag warn">限 ${wlCnt} 个模型</span>`
           : `<span class="tag">全模型</span>`;
+      const qInfo = state.quotaOverview ? state.quotaOverview[fullKey] || null : null;
+      const rawUsed = qInfo ? qInfo.total_used : null;
+      const hasValidUsed = typeof rawUsed === 'number' && Number.isFinite(rawUsed) && rawUsed >= 0;
+      const defQuota = qInfo && typeof qInfo.default === 'number' ? qInfo.default : null;
+      const usageTag = hasValidUsed
+        ? `<span class="tag primary">本周期已用 ${esc(rawUsed)} 次${t.is_admin ? '' : defQuota === -1 ? ' · 不限' : defQuota !== null ? ` · 默限 ${esc(defQuota)}` : ''}</span>`
+        : '';
       return `
         <div class="card key-card">
           <div class="row-between">
@@ -1211,13 +1301,14 @@ function renderKeysView() {
               ${t.is_admin ? '<span class="tag ok">超管</span>' : ''}
               <span class="tag ${t.status === 1 ? 'ok' : 'err'}">${t.status === 1 ? '可用' : '已停用'}</span>
               ${modelTag}
+              ${usageTag}
             </div>
           </div>
           ${t.purpose ? `<div class="muted">备注：${esc(t.purpose)}</div>` : ''}
           <div class="key-secret mono">${esc(masked)} · ${esc(formatExpiry(t))}</div>
           <div class="key-actions">
             <button class="btn sm primary js-copy" data-id="${esc(t.id)}">发给朋友</button>
-            <button class="btn sm js-quota" data-id="${esc(t.id)}">改次数</button>
+            <button class="btn sm js-quota" data-id="${esc(t.id)}">查/改额度</button>
             <button class="btn sm js-models" data-id="${esc(t.id)}" ${state.capabilities.modelsSwitch ? '' : 'disabled'}>选模型</button>
             <button class="btn sm js-more" data-id="${esc(t.id)}">⋯</button>
           </div>
@@ -1226,15 +1317,134 @@ function renderKeysView() {
     })
     .join('');
 
+  const summaryBar = state.tokens.length
+    ? `<div class="summary-strip">
+         <div class="muted">共 <b style="color:var(--text)">${state.tokens.length}</b> 把 Key</div>
+         <div class="muted">${
+           quotaSummary.mode === 'complete'
+             ? `本周期合计已用 <b style="color:var(--primary)">${esc(quotaSummary.totalUsed)}</b> 次`
+             : quotaSummary.mode === 'partial'
+               ? `已统计 ${esc(quotaSummary.counted)}/${esc(quotaSummary.total)} 把 · 合计 <b style="color:var(--primary)">${esc(quotaSummary.totalUsed)}</b> 次`
+               : esc(quotaSummary.label)
+         }</div>
+       </div>`
+    : '';
+
   return (
-    cards ||
+    (summaryBar + cards) ||
     `<div class="card"><div class="card-title">还没有发过 Key</div><div class="muted">点右下角「+ 发新 Key」，填个朋友名字就能一键生成并复制发给对方啦。</div></div>`
   );
+}
+
+function formatTokNum(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return '0';
+  if (v >= 1000000) return (v / 1000000).toFixed(2) + 'M';
+  if (v >= 10000) return (v / 1000).toFixed(1) + 'K';
+  return v.toLocaleString();
+}
+
+function formatTokCn(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return '0';
+  if (v >= 100000000) return (v / 100000000).toFixed(2).replace(/\.?0+$/, '') + ' 亿';
+  if (v >= 10000) return Math.round(v / 10000).toLocaleString() + ' 万';
+  return v.toLocaleString();
+}
+
+function formatResetDur(sec) {
+  const s = Math.max(0, Math.floor(Number(sec || 0)));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h} 小时 ${m} 分钟`;
+  return `${m} 分钟`;
+}
+
+function renderUpstreamPoolCard() {
+  if (state.upstreamQuotasStatus === 'unavailable') {
+    return `
+      <div class="card">
+        <div class="row-between" style="margin-bottom:4px">
+          <div class="card-title" style="margin:0">🔋 上游号池模型额度总量</div>
+          <span class="tag warn">暂时不可用</span>
+        </div>
+        <div class="muted">${esc(state.upstreamQuotasError || '上游反代暂时无法响应')}（不影响发 Key 与配额管理）</div>
+      </div>
+    `;
+  }
+  const uq = state.upstreamQuotas;
+  if (!uq || !Array.isArray(uq.models)) return '';
+  const tiers = uq.tier_counts && typeof uq.tier_counts === 'object'
+    ? Object.entries(uq.tier_counts).map(([k, v]) => `${k}: ${v}`).join(' · ')
+    : '';
+  const rowsHtml = uq.models
+    .map((m) => {
+      const remCalls = Number(m.remaining_calls || 0);
+      const totCalls = Number(m.total_calls || 0);
+      const usedCalls = Number(m.used_calls || 0);
+      const callPct = totCalls > 0 ? Math.min(100, Math.round((remCalls / totCalls) * 100)) : 0;
+      const hasTok = Boolean(m.has_token_limit && m.total_tokens);
+      const remTok = Number(m.remaining_tokens || 0);
+      const totTok = Number(m.total_tokens || 0);
+      const usedTok = Number(m.used_tokens || 0);
+      const tokPct = hasTok && totTok > 0 ? Math.min(100, Math.round((remTok / totTok) * 100)) : 0;
+      const avail = Number(m.available_accounts || 0);
+      const elig = Number(m.eligible_accounts || 0);
+      const ok = avail > 0 && remCalls > 0;
+      return `
+        <div class="pool-model-row">
+          <div class="row-between">
+            <span class="mono" style="font-size:12px;font-weight:800">${esc(m.model)}</span>
+            <span class="tag ${ok ? 'ok' : 'err'}">${ok ? `可用 ${avail}/${elig}` : '已用尽'}</span>
+          </div>
+          <div>
+            <div class="row-between muted">
+              <span>调用次数</span>
+              <span><b style="color:var(--text)">${esc(remCalls)}</b> / ${esc(totCalls)} 次（已用 ${esc(usedCalls)}）</span>
+            </div>
+            <div class="q-bar"><div class="q-bar-fill ${callPct <= 20 ? 'warn' : ''}" style="width:${callPct}%"></div></div>
+          </div>
+          ${
+            hasTok
+              ? `<div>
+                  <div class="row-between muted">
+                    <span>Token 额度</span>
+                    <span><b style="color:var(--ok)">${esc(formatTokCn(remTok))}</b> / ${esc(formatTokCn(totTok))}（已用 ${esc(formatTokCn(usedTok))}）</span>
+                  </div>
+                  <div class="q-bar"><div class="q-bar-fill ${tokPct <= 20 ? 'warn' : 'tok'}" style="width:${tokPct}%"></div></div>
+                </div>`
+              : ''
+          }
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="card">
+      <div class="row-between" style="margin-bottom:8px">
+        <div class="card-title" style="margin:0">🔋 上游号池模型额度总量</div>
+        ${tiers ? `<span class="tag primary">${esc(tiers)}</span>` : ''}
+      </div>
+      <div class="grid-2" style="margin-bottom:10px">
+        <div class="stat-box">
+          <div class="muted">已启用账号</div>
+          <div class="stat-num" style="font-size:18px">${esc(uq.enabled_accounts ?? 0)} / ${esc(uq.total_accounts ?? 0)}</div>
+        </div>
+        <div class="stat-box">
+          <div class="muted">距离下次重置</div>
+          <div class="stat-num" style="font-size:16px">${esc(formatResetDur(uq.quota_reset_in_seconds))}</div>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px">${rowsHtml}</div>
+    </div>
+  `;
 }
 
 function renderStatusView() {
   const h = state.health || {};
   const stats = h.stats || {};
+  const ls = state.logStats || {};
   const origin = state.friendBaseUrl;
   const apiUrl = origin ? `${origin}/v1` : '未配置朋友公网入口（安全策略：不回退管理地址）';
   const myUrl = origin ? `${origin}/my` : '';
@@ -1243,20 +1453,29 @@ function renderStatusView() {
     ? `<div class="muted" style="color:var(--danger)">日志加载失败：${esc(state.logsError)}</div>`
     : state.logs.length
       ? state.logs
-          .map(
-            (l) => `
+          .map((l) => {
+            const pt = Number(l.prompt_tokens || 0);
+            const ct = Number(l.completion_tokens || 0);
+            const tt = Number(l.total_tokens || pt + ct || 0);
+            const tokLine =
+              tt > 0
+                ? `<div class="muted">🪙 总 ${esc(tt.toLocaleString())} tok（输入 ${esc(pt.toLocaleString())} / 输出 ${esc(ct.toLocaleString())}）</div>`
+                : '';
+            return `
         <div class="log-item">
           <div class="row-between">
             <span class="mono" style="font-size:12px;font-weight:700">${esc(l.model || '-')}</span>
             <span class="tag ${Number(l.status) === 200 ? 'ok' : 'err'}">HTTP ${esc(l.status || '-')}</span>
           </div>
           <div class="muted">${esc(l.key_name || l.key_id || 'unknown')} · ${Math.round(Number(l.duration_ms || 0))}ms ${l.error_type ? '· ' + esc(l.error_type) : ''}</div>
-        </div>`
-          )
+          ${tokLine}
+        </div>`;
+          })
           .join('')
       : '<div class="muted">暂无日志，可点击「刷新日志」拉取</div>';
 
   return `
+    ${renderUpstreamPoolCard()}
     <div class="card">
       <div class="card-title">服务状态</div>
       <div class="grid-2">
@@ -1271,6 +1490,32 @@ function renderStatusView() {
       </div>
     </div>
     <div class="card">
+      <div class="row-between" style="margin-bottom:8px">
+        <div class="card-title" style="margin:0">Token 消耗统计</div>
+        <span class="muted">${state.logsOnlyError ? '全部失败记录统计' : '全部筛选记录统计'}</span>
+      </div>
+      ${
+        state.logsError
+          ? `<div class="muted" style="color:var(--danger)">统计暂不可用（日志加载失败）</div>`
+          : state.logStats
+            ? `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+                <div class="stat-box">
+                  <div class="muted">输入 Token</div>
+                  <div class="stat-num" style="font-size:18px">${esc(formatTokNum(ls.prompt_tokens))}</div>
+                </div>
+                <div class="stat-box">
+                  <div class="muted">输出 Token</div>
+                  <div class="stat-num" style="font-size:18px">${esc(formatTokNum(ls.completion_tokens))}</div>
+                </div>
+                <div class="stat-box">
+                  <div class="muted">总 Token</div>
+                  <div class="stat-num" style="font-size:18px">${esc(formatTokNum(ls.total_tokens))}</div>
+                </div>
+              </div>`
+            : `<div class="muted">暂无统计，点击下方「刷新日志」拉取</div>`
+      }
+    </div>
+    <div class="card">
       <div class="card-title">朋友访问地址</div>
       <div class="key-secret mono" style="margin-bottom:8px">${esc(apiUrl)}</div>
       <div class="row">
@@ -1280,7 +1525,7 @@ function renderStatusView() {
     </div>
     <div class="card">
       <div class="row-between" style="margin-bottom:10px">
-        <div class="card-title" style="margin:0">最近调用日志</div>
+        <div class="card-title" style="margin:0">最近 60 条调用日志</div>
         <div class="row">
           <label class="row muted" style="gap:4px">
             <input type="checkbox" id="log-err-only" ${state.logsOnlyError ? 'checked' : ''} /> 仅失败
